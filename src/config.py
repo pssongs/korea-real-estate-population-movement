@@ -9,7 +9,9 @@ START_DATE = 202301
 END_DATE = 202606
 BATCH_MONTHS = 3
 
-SERVICE_KEY=os.getenv('POP_FLOW_SERVICE_KEY')
+from urllib.parse import unquote
+
+SERVICE_KEY = unquote(os.getenv("SERVICE_KEY"))
 POP_FLOW_BASE_URL="https://apis.data.go.kr/1741000/ppltnDataStus/selectPpltnDataStus"
 POP_FLOW_COLUMNS = ["statsYm",   
         "mvinCtpvNm",

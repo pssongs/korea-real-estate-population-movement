@@ -2,7 +2,7 @@ import pandas as pd
 import requests, time, logging
 import xml.etree.ElementTree as ET
 from sqlalchemy import text, create_engine
-from config import SERVICE_KEY, APT_SALES_BASE_URL, APT_SALES_COLUMNS, END_DATE, DB_URL
+from config import SERVICE_KEY, APT_SALES_BASE_URL, APT_SALES_COLUMNS, START_DATE, END_DATE, DB_URL
 from seoul_population_flow_etl  import read_sql_file
 
 logging.basicConfig(
@@ -65,113 +65,211 @@ def clean(df):
     df['dealAmount'] = df['dealAmount'].str.replace(',','',regex=False).astype(int)
     return df
 
+
 def fetch_response(param, current_date, district):
     max_retries = 3
 
-    for attempt in range(max_retries):
+    for attempt in range(1, max_retries + 1):
         try:
             response = requests.get(
                 APT_SALES_BASE_URL,
                 params=param,
-                timeout=30)
+                timeout=(10, 30)
+            )
+
             response.raise_for_status()
 
-            root = ET.fromstring(response.text)
+            root = ET.fromstring(response.content)
 
-            total_rows = int(root.findtext('.//totalCount', default='0'))
+            # Check API-level errors returned inside XML
+            result_code = root.findtext(
+                ".//resultCode"
+            )
+
+            result_msg = root.findtext(
+                ".//resultMsg"
+            )
+
+            if result_code and result_code not in ("00", "000"):
+                raise RuntimeError(
+                    f"API error {result_code}: {result_msg}"
+                )
+
+            total_rows = int(
+                root.findtext(".//totalCount", default="0")
+            )
 
             return root, total_rows
 
+        except (
+            requests.exceptions.ConnectionError,
+            requests.exceptions.Timeout
+        ) as e:
 
-        except requests.exceptions.ReadTimeout:
             logger.warning(
-                f"Timeout: {current_date} info of {district} "
-                f"(attempt {attempt + 1}/{max_retries})"
+                f"Request failed for {district}, "
+                f"{current_date}, attempt "
+                f"{attempt}/{max_retries}: {e}"
             )
 
-            if attempt < max_retries - 1:
-                time.sleep(2)
-    else:
-        logger.error(
-            f"Failed to fetch {current_date} info of {district} "
-            f"after {max_retries} attempts."
-        )
-        raise RuntimeError()
+            if attempt == max_retries:
+                raise RuntimeError(
+                    f"Failed to fetch {district} "
+                    f"for {current_date}"
+                ) from e
 
-def main():
-    district_info_df = pd.read_csv('/workspaces/korea-real-estate-population-movement/data/seoul_district_codes.csv')
+            time.sleep(2 ** attempt)
+
+
+def load_apartment_sales(start_date, end_date):
+    district_info_df = pd.read_csv(
+        '/workspaces/korea-real-estate-population-movement/data/seoul_district_codes.csv'
+    )
     district_info = read_district_code_five(district_info_df)
 
-    engine = create_engine(DB_URL,
-                           pool_pre_ping=True)
+    engine = create_engine(DB_URL, pool_pre_ping=True)
 
-    create_individual_apt_sales_table_sql = read_sql_file('/workspaces/korea-real-estate-population-movement/sql/etl/create_individual_apt_sales_table.sql')
-    with engine.begin() as conn:
-        conn.execute(text(create_individual_apt_sales_table_sql))
-
-    cols = [
-        'apt_name',
-        'build_year',
-        'deal_date',
-        'floor',
-        'district_code',
-        'price_manwon',
-        'size_m2',
-        'unit',
-        'dong'
-    ]
-
-    current_date = pd.to_datetime('202303',format='%Y%m')
-    end_date = pd.to_datetime(END_DATE,format='%Y%m')
-    while current_date <= end_date:
-        data = []
-        date = current_date.strftime(format='%Y%m')
-
-        for district in district_info:
-
-            param = {
-            'LAWD_CD':district_info[district],
-            'DEAL_YMD':date,
-            'serviceKey': SERVICE_KEY,
-            'numOfRows':300,
-            'pageNo':1 
-            }
-
-            root, total_rows = fetch_response(param,current_date,district)
-
-            if total_rows > 300:
-                param["numOfRows"] = total_rows
-
-                root, _ = fetch_response(param,current_date,district)
-
-            df = convert_date_column(
-                    rename_df(
-                        clean(
-                            return_df(
-                                root
-                            )
-                        )
-                    )
-                )
-
-            data.append(df)
-        
-        result = pd.concat(data, ignore_index=True)
-
-        result = result.drop_duplicates(subset=cols)
-
-        result = result.to_dict(orient="records")
-        
-        insert_individual_apt_sales_sql = read_sql_file('/workspaces/korea-real-estate-population-movement/sql/etl/insert_individual_apt_sales.sql')
+    try:
+        create_table_sql = read_sql_file(
+            '/workspaces/korea-real-estate-population-movement/sql/etl/create_individual_apt_sales_table.sql'
+        )
 
         with engine.begin() as conn:
-            logger.info(f"Inserting {current_date} data into DB...")
-            conn.execute(text(insert_individual_apt_sales_sql), result)
-            logger.info(f"Successfully inserted {current_date} data into DB.")
+            conn.execute(text(create_table_sql))
+
+        insert_sql = read_sql_file(
+            '/workspaces/korea-real-estate-population-movement/sql/etl/insert_individual_apt_sales.sql'
+        )
+
+        delete_sql = text("""
+            DELETE FROM individual_apt_sales
+            WHERE deal_date = :deal_date
+        """)
+
+        cols = [
+            'apt_name',
+            'build_year',
+            'deal_date',
+            'floor',
+            'district_code',
+            'price_manwon',
+            'size_m2',
+            'unit',
+            'dong'
+        ]
+
+        page_size = 300
+
+        current_date = pd.Period(start_date, freq='M')
+        end_date = pd.Period(end_date, freq='M')
+
+        while current_date <= end_date:
+            date = current_date.strftime('%Y%m')
+            monthly_data = []
+
+            logger.info(f"Fetching apartment sales for {date}")
+
+            # Fetch all districts before modifying the database.
+            for district, district_code in district_info.items():
+
+                param = {
+                    'LAWD_CD': district_code,
+                    'DEAL_YMD': date,
+                    'serviceKey': SERVICE_KEY,
+                    'numOfRows': page_size,
+                    'pageNo': 1
+                }
+
+                root, total_rows = fetch_response(
+                    param, current_date, district
+                )
+
+                if total_rows == 0:
+                    logger.info(
+                        f"No records for {district} in {date}"
+                    )
+                    continue
+
+                total_pages = (
+                    total_rows + page_size - 1
+                ) // page_size
+
+                district_data = []
+
+                for page in range(1, total_pages + 1):
+
+                    if page > 1:
+                        param['pageNo'] = page
+
+                        root, _ = fetch_response(
+                            param, current_date, district
+                        )
+
+                    df = return_df(root)
+
+                    if not df.empty:
+                        df = convert_date_column(
+                            rename_df(
+                                clean(df)
+                            )
+                        )
+
+                        district_data.append(df)
+
+                if district_data:
+                    district_df = pd.concat(
+                        district_data,
+                        ignore_index=True
+                    )
+
+                    monthly_data.append(district_df)
+
+                logger.info(
+                    f"Fetched {district} data for {date}"
+                )
+
+            # Do not delete existing data if the entire fetch
+            # unexpectedly returned no records.
+            if not monthly_data:
+                raise RuntimeError(
+                    f"No records fetched for any district in {date}. "
+                    "Existing database records were preserved."
+                )
+
+            result = pd.concat(
+                monthly_data,
+                ignore_index=True
+            )
+
+            result = result.drop_duplicates(subset=cols)
+
+            records = result.to_dict(orient='records')
+
+            # Replace the entire month in one transaction.
+            with engine.begin() as conn:
+
+                logger.info(f"Replacing existing records for {date}")
+
+                conn.execute(
+                    delete_sql,
+                    {'deal_date': date}
+                )
+
+                conn.execute(
+                    text(insert_sql),
+                    records
+                )
+
+                logger.info(
+                    f"Successfully replaced {date}: "
+                    f"{len(records)} records inserted."
+                )
+
+            current_date += 1
+
+    finally:
+        engine.dispose()
 
 
-        current_date += pd.DateOffset(months=1)
-
-if __name__ == "__main__": 
-     
-     main()
+if __name__ == '__main__':
+    load_apartment_sales(START_DATE,END_DATE)
