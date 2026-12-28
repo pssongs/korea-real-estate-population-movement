@@ -8,4 +8,5 @@ CREATE TABLE IF NOT EXISTS seoul_population_flow (
     male INT,
     female INT,
     PRIMARY KEY (date, from_province, to_province, from_district, to_district)
+    
 )

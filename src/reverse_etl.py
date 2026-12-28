@@ -1,6 +1,6 @@
 import pandas as pd
 from sqlalchemy import text, create_engine
-from config import DB_URL
+from config import DB_URL, GOOGLE_SERVICE_KEY
 import gspread
 from google.oauth2.service_account import Credentials
 import logging
@@ -24,7 +24,7 @@ credentials = Credentials.from_service_account_file(
 
 client = gspread.authorize(credentials)
 
-spreadsheet = client.open_by_key('17jfM_ifrt0BltTI1l-pptB1igFcvOFGc7xirtuTNB-g')
+spreadsheet = client.open_by_key(GOOGLE_SERVICE_KEY)
 worksheet = spreadsheet.sheet1
 
 existing_data = worksheet.get_all_records()
